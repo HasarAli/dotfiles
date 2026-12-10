@@ -1,4 +1,5 @@
 {
+  "cleanupPeriodDays": 365,
   "respectGitignore": false,
   "syncClaudeAiSkills": false,
   "syncClaudeAiPlugins": false,
@@ -95,5 +96,8 @@
   "claudeInChromeDefaultEnabled": false,
   "autoConnectIde": false,
   "autoInstallIdeExtension": false,
-  "autoAddRemoteControlDaemonWorker": false
+  "autoAddRemoteControlDaemonWorker": false,
+  "env": {
+    "CLAUDE_CODE_EXPERIMENTAL_CODE_MODE": "1"
+  }
 }
