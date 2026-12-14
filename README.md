@@ -90,6 +90,24 @@ installed for you.
 
 herdr's own `plugins.json` is machine-specific and stays untracked.
 
+## Container image updates
+
+`image-update` keeps Quadlet containers on their tags' newest images, but only
+once a new image has been out for 3 days (`IMAGE_UPDATE_HOLD_DAYS`). It then
+runs `podman auto-update`, which restarts the containers and rolls back any
+that fail to start; a rolled-back image is never tried again. Containers opt
+in with `AutoUpdate=local`. Needs `podman` and `skopeo`.
+
+For rootless Quadlets, enable the daily timer in place of Podman's own:
+
+```bash
+systemctl --user disable --now podman-auto-update.timer
+systemctl --user enable --now image-update.timer
+image-update --dry-run   # what is current, held, or ready
+```
+
+For system Quadlets, run it as root from a system timer instead.
+
 ## Bash
 
 ### Prompt

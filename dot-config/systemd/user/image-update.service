@@ -1,0 +1,9 @@
+[Unit]
+Description=Update container images after their hold period
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/image-update
+TimeoutStartSec=2h

@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# Update the images behind Quadlet containers, holding each new release first.
+#
+# Every run asks the registry which digest each image tag points to and records
+# when it first saw that digest. Once a digest has been out for the hold period
+# (IMAGE_UPDATE_HOLD_DAYS, default 3), it is pulled and the local tag moved to it.
+# Quadlet builds whose FROM image moved are rebuilt, then `podman auto-update`
+# restarts the containers on the new images and rolls back any that fail to
+# start. A digest that was rolled back is never tried again.
+#
+# The hold counts from when this machine first saw a digest, not from the date
+# inside the image: a publisher can set that date to anything.
+#
+# Containers opt in with AutoUpdate=local. Run as root for system Quadlets
+# (/etc/containers/systemd), or as a user for that user's Quadlets
+# (~/.config/containers/systemd). Needs podman and skopeo.
+#
+#   image-update             update
+#   image-update --dry-run   record and report what is current, held, or ready;
+#                            pull and restart nothing
+set -euo pipefail
+
+hold_days=${IMAGE_UPDATE_HOLD_DAYS:-3}
+dry_run=false
+case ${1:-} in
+  --dry-run) dry_run=true ;;
+  "") ;;
+  *) echo "usage: image-update [--dry-run]" >&2; exit 2 ;;
+esac
+
+if (( EUID == 0 )); then
+  quadlet_dir=/etc/containers/systemd
+  state_dir=/var/lib/image-update
+  systemctl=(systemctl)
+else
+  quadlet_dir=${XDG_CONFIG_HOME:-$HOME/.config}/containers/systemd
+  state_dir=${XDG_STATE_HOME:-$HOME/.local/state}/image-update
+  systemctl=(systemctl --user)
+fi
+state=$state_dir/seen.tsv   # ref <TAB> digest <TAB> first-seen epoch <TAB> seen|rejected
+mkdir -p "$state_dir"
+touch "$state"
+exec 9>"$state_dir/lock"
+flock -n 9 || { echo "another image-update is running" >&2; exit 1; }
+
+now=$(date +%s)
+cutoff=$(( now - hold_days * 86400 ))
+
+# Value of the last KEY= line in a unit file.
+unit_value() { sed -n "s/^$2=//p" "$1" | tail -n1; }
+
+# Strip the tag from a reference; a registry port (host:5000/img) is not a tag.
+repo_of() {
+  local ref=$1
+  if [[ ${ref##*/} == *:* ]]; then echo "${ref%:*}"; else echo "$ref"; fi
+}
+
+# Images a Containerfile builds FROM, skipping earlier stages and scratch.
+from_images() {
+  awk '
+    toupper($1) == "FROM" {
+      i = 2; while ($i ~ /^--/) i++
+      img = $i
+      if (tolower($(i+1)) == "as") stage[tolower($(i+2))] = 1
+      if (img != "scratch" && !(tolower(img) in stage) && img !~ /\$/) print img
+    }' "$1"
+}
+
+# Containerfile path of a .build unit. A relative File= is relative to the
+# build context (SetWorkingDirectory=) when that is a path, else to the unit.
+build_file() {
+  local unit=$1 file ctx
+  file=$(unit_value "$unit" File)
+  ctx=$(unit_value "$unit" SetWorkingDirectory)
+  [[ $ctx == /* ]] || ctx=$(dirname "$unit")
+  [[ -n $file ]] || file=Containerfile
+  [[ $file == /* ]] || file=$ctx/$file
+  [[ -f $file ]] || { [[ -f $ctx/Dockerfile && $(basename "$file") == Containerfile ]] && file=$ctx/Dockerfile; }
+  echo "$file"
+}
+
+declare -A tracked=()      # ref -> 1
+declare -A build_bases=()  # build service -> space-separated base refs
+
+if [[ -d $quadlet_dir ]]; then
+  while IFS= read -r unit; do
+    grep -q '^AutoUpdate=' "$unit" || continue
+    image=$(unit_value "$unit" Image)
+    [[ $image == *.build || $image == *.image || $image == *@sha256:* || $image == localhost/* || -z $image ]] && continue
+    tracked[$image]=1
+  done < <(find "$quadlet_dir" -path "$quadlet_dir/users" -prune -o -name '*.container' -print)
+
+  while IFS= read -r unit; do
+    file=$(build_file "$unit")
+    [[ -f $file ]] || { echo "skip $(basename "$unit"): no Containerfile at $file" >&2; continue; }
+    service=$(basename "$unit" .build)-build.service
+    bases=$(from_images "$file" | grep -v '@sha256:' | tr '\n' ' ')
+    build_bases[$service]=$bases
+    for ref in $bases; do tracked[$ref]=1; done
+  done < <(find "$quadlet_dir" -path "$quadlet_dir/users" -prune -o -name '*.build' -print)
+fi
+
+declare -A previous_id=()  # ref -> image ID before this run moved it
+declare -A moved_to=()     # ref -> digest this run moved it to
+
+reject() {
+  awk -F'\t' -v OFS='\t' -v r="$1" -v d="$2" '$1==r && $2==d {$4="rejected"} 1' "$state" >"$state.tmp"
+  mv "$state.tmp" "$state"
+}
+
+for ref in $(printf '%s\n' "${!tracked[@]}" | sort); do
+  repo=$(repo_of "$ref")
+  if ! remote=$(skopeo inspect --raw "docker://$ref" 2>/dev/null | sha256sum | cut -d' ' -f1) || [[ $remote == e3b0c442* ]]; then
+    echo "$ref: registry lookup failed" >&2
+    continue
+  fi
+  remote=sha256:$remote
+  grep -qP "^\Q$ref\E\t\Q$remote\E\t" "$state" || printf '%s\t%s\t%s\tseen\n' "$ref" "$remote" "$now" >>"$state"
+
+  ready=$(awk -F'\t' -v r="$ref" -v c="$cutoff" '$1==r && $4=="seen" && $3<=c {d=$2} END {print d}' "$state")
+  current=$(podman image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$ref" 2>/dev/null || true)
+
+  if grep -qxF "$repo@$remote" <<<"$current"; then
+    echo "$ref: current"
+  elif [[ -z $ready ]] || grep -qxF "$repo@$ready" <<<"$current"; then
+    seen=$(awk -F'\t' -v r="$ref" -v d="$remote" '$1==r && $2==d {print $3}' "$state")
+    if [[ $(awk -F'\t' -v r="$ref" -v d="$remote" '$1==r && $2==d {print $4}' "$state") == rejected ]]; then
+      echo "$ref: newest release ${remote:7:12} was rolled back; waiting for the next one"
+    else
+      echo "$ref: holding ${remote:7:12}, $(( (seen + hold_days * 86400 - now + 3599) / 3600 ))h left"
+    fi
+  elif $dry_run; then
+    echo "$ref: ready, would move to ${ready:7:12}"
+  else
+    echo "$ref: moving to ${ready:7:12}"
+    previous_id[$ref]=$(podman image inspect --format '{{.Id}}' "$ref" 2>/dev/null || true)
+    podman pull -q "$repo@$ready" >/dev/null
+    podman tag "$repo@$ready" "$ref"
+    moved_to[$ref]=$ready
+  fi
+done
+
+$dry_run && exit 0
+(( ${#moved_to[@]} )) || exit 0
+
+# Put a base image back where it was and never offer that digest again.
+undo_move() {
+  local ref=$1
+  reject "$ref" "${moved_to[$ref]}"
+  if [[ -n ${previous_id[$ref]} ]]; then podman tag "${previous_id[$ref]}" "$ref"; fi
+  echo "$ref: rolled back from ${moved_to[$ref]:7:12}"
+}
+
+declare -A rebuilt=()  # built image -> build service
+for service in "${!build_bases[@]}"; do
+  needs=false
+  for ref in ${build_bases[$service]}; do [[ -n ${moved_to[$ref]:-} ]] && needs=true; done
+  $needs || continue
+  echo "rebuilding $service"
+  if "${systemctl[@]}" restart "$service"; then
+    image=$(unit_value "$(find "$quadlet_dir" -name "${service%-build.service}.build" | head -n1)" ImageTag)
+    rebuilt[$image]=$service
+  else
+    echo "$service failed" >&2
+    for ref in ${build_bases[$service]}; do [[ -n ${moved_to[$ref]:-} ]] && undo_move "$ref"; done
+  fi
+done
+
+# auto-update restarts every container whose tag now points at a different
+# image, and rolls back any whose unit fails to come back up.
+while IFS=$'\t' read -r unit image updated; do
+  echo "$unit: $updated"
+  [[ $updated == true || $updated == false ]] && continue
+  if [[ -n ${rebuilt[$image]:-} ]]; then
+    for ref in ${build_bases[${rebuilt[$image]}]}; do [[ -n ${moved_to[$ref]:-} ]] && undo_move "$ref"; done
+  else
+    for ref in "${!moved_to[@]}"; do [[ $ref == "$image" ]] && reject "$ref" "${moved_to[$ref]}"; done
+  fi
+done < <(podman auto-update --format '{{.Unit}}\t{{.Image}}\t{{.Updated}}')
+
+podman image prune -f >/dev/null
