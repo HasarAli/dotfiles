@@ -14,6 +14,7 @@ dot-claude/*
 dot-config/herdr/plugins.json
 dot-config/herdr/*.log
 dot-config/herdr/*.sock
+dot-config/herdr/*.sock.agent
 dot-config/herdr/session.json
 dot-config/herdr/session-snapshots/
 dot-config/herdr/.plugins.lock
