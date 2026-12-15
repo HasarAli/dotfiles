@@ -3,6 +3,11 @@ case $- in
     *) return ;;
 esac
 
+# Fedora's bash reads no system rc file on its own (Debian's reads
+# /etc/bash.bashrc), so source it: it runs /etc/profile.d for terminal windows,
+# which is where Bazzite puts Homebrew on PATH.
+[ -f /etc/bashrc ] && . /etc/bashrc
+
 # A non-login shell never reads .bash_profile, so load the shared environment
 # here too; a login shell already has it, and the file skips itself.
 [ -f "$HOME/.bash_env" ] && . "$HOME/.bash_env"
