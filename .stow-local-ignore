@@ -7,6 +7,7 @@
 ^/install\.sh
 ^/container
 ^/macos
+^/os
 ^/\.devcontainer
 ^/\.sops\.yaml
 ^/secrets

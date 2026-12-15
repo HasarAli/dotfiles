@@ -4,7 +4,8 @@ Bash, Herdr, Neovim, pi tuned for devpods. One command to install.
 
 ## Setup
 
-Requires **Debian, Ubuntu, or macOS**.
+Requires **Debian, Ubuntu, Fedora (including atomic variants such as Bazzite), or macOS**.
+Each has its own package step in `os/<name>.sh`; everything else in `install.sh` is shared.
 
 ```sh
 git clone <repo-url> dotfiles

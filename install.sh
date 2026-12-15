@@ -38,14 +38,18 @@ configure_privilege() {
     SUDO="sudo"
 }
 
+# Names the file under os/ that installs this machine's system packages.
 detect_os() {
     case "$(uname -s)" in
         Darwin) printf 'macos\n' ;;
         Linux)
             if [[ -f /etc/debian_version ]]; then
                 printf 'debian\n'
+            elif [[ -f /etc/fedora-release ]] ||
+                grep -qsE '^ID(_LIKE)?=.*fedora' /etc/os-release; then
+                printf 'fedora\n'
             else
-                printf 'Error: Unsupported Linux distribution. Only Debian/Ubuntu supported.\n' >&2
+                printf 'Error: Unsupported Linux distribution. Only Debian/Ubuntu and Fedora supported.\n' >&2
                 return 1
             fi
             ;;
@@ -54,99 +58,6 @@ detect_os() {
             return 1
             ;;
     esac
-}
-
-# An install this script just made is not on PATH yet; brew's own shellenv
-# reports the prefix, which differs between Apple silicon and Intel.
-activate_homebrew() {
-    local candidate
-
-    for candidate in /opt/homebrew/bin/brew /usr/local/bin/brew; do
-        if [[ -x "$candidate" ]]; then
-            eval "$("$candidate" shellenv)"
-            return 0
-        fi
-    done
-
-    return 1
-}
-
-install_homebrew() {
-    if command -v brew >/dev/null 2>&1 || activate_homebrew; then
-        return 0
-    fi
-
-    # Homebrew refuses to run as root and would scatter an admin-owned prefix.
-    if [[ "$(id -u)" -eq 0 ]]; then
-        printf 'Error: Homebrew cannot be installed as root. Run this as an admin user.\n' >&2
-        return 1
-    fi
-
-    printf 'Homebrew not found. Installing it...\n'
-    printf 'It will prompt for your password to create /opt/homebrew.\n'
-
-    NONINTERACTIVE=1 /bin/bash -c \
-        "$(curl --fail --location --silent --show-error \
-            https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-
-    if ! activate_homebrew; then
-        printf 'Error: Homebrew install finished but brew is still not on PATH.\n' >&2
-        return 1
-    fi
-}
-
-# Only what mise cannot supply: the C-library-level tools and herdr, which
-# publishes no Darwin release asset.
-install_macos() {
-    install_homebrew
-
-    printf 'Installing system packages via Homebrew...\n'
-    # bash-completion@2 is the Bash 4+ series; the unversioned formula targets
-    # Bash 3.2 and conflicts with it. .bashrc sources the @2 profile.d script.
-    brew install age bash-completion@2 git herdr jq poppler stow
-}
-
-# build-essential compiles Neovim's tree-sitter parsers and telescope-fzf-native,
-# unzip unpacks Mason's downloads, poppler-utils gives pi's web-fetch pdftotext,
-# and less is the PAGER.
-install_debian() {
-    printf 'Installing system packages via apt...\n'
-    $SUDO apt-get update -qq
-    $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -qq -y \
-        age bash-completion build-essential curl git jq less poppler-utils stow unzip
-}
-
-# launchd owns the herdr server so it lives in the Aqua login session and keeps
-# login-keychain access; see the plist for what breaks otherwise. Runs after
-# stowing, which links the plist into ~/.config/herdr.
-install_herdr_agent() {
-    local target=$HOME/Library/LaunchAgents/local.herdr-server.plist
-    local template=$DOTFILES_DIR/macos/herdr-server.plist.in
-    local herdr shell_bin path
-
-    # macos/ is gitignored, so a fresh clone has no template.
-    if [[ ! -f "$template" ]]; then
-        printf 'Skipping the herdr LaunchAgent: %s is missing.\n' "$template" >&2
-        return 0
-    fi
-
-    herdr=$(command -v herdr) || {
-        printf 'Skipping the herdr LaunchAgent: herdr is not on PATH.\n' >&2
-        return 0
-    }
-    shell_bin=$(command -v bash)
-    path="$HOME/.local/share/mise/shims:$HOME/.local/bin:$(dirname "$herdr"):/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-
-    printf 'Registering the herdr server LaunchAgent...\n'
-    mkdir -p "$HOME/Library/LaunchAgents" "$HOME/.config/herdr"
-    sed -e "s|@HOME@|$HOME|g" \
-        -e "s|@HERDR@|$herdr|g" \
-        -e "s|@SHELL@|$shell_bin|g" \
-        -e "s|@PATH@|$path|g" \
-        "$template" >"$target"
-
-    launchctl bootout "gui/$UID/local.herdr-server" 2>/dev/null || true
-    launchctl bootstrap "gui/$UID" "$target"
 }
 
 # Stow refuses to replace a plain file, such as the .bashrc a new account gets
@@ -254,15 +165,16 @@ main() {
     local os
     os=$(detect_os) || return 1
 
-    case "$os" in
-        macos) install_macos ;;
-        debian) install_debian ;;
-    esac
+    # Each os/<name>.sh defines install_packages, and may define after_link
+    # for work that needs the stowed tree.
+    # shellcheck source=/dev/null
+    . "${DOTFILES_DIR}/os/${os}.sh"
 
+    install_packages
     link_dotfiles
 
-    if [[ $os == macos ]]; then
-        install_herdr_agent
+    if declare -F after_link >/dev/null; then
+        after_link
     fi
 
     install_runtimes
